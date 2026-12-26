@@ -33,7 +33,9 @@ defmodule Bonfire.Data.AccessControl.Grant do
     |> Changeset.assoc_constraint(:acl)
     |> Changeset.assoc_constraint(:subject)
     |> Changeset.assoc_constraint(:verb)
-    |> Changeset.unique_constraint(@unique_index)
+    |> Changeset.unique_constraint(@unique_index,
+      name: :bonfire_data_access_control_grant_unique_idx
+    )
   end
 end
 
@@ -45,7 +47,11 @@ defmodule Bonfire.Data.AccessControl.Grant.Migration do
   alias Bonfire.Data.AccessControl.Grant
 
   @grant_table Grant.__schema__(:source)
-  @unique_index [:acl_id, :subject_id, :verb_id]
+  # starts with the subject so that deleting any pointer finds the grants to it (the foreign key on `subject_id`), lookups by ACL have the covering index
+  @unique_index [:subject_id, :acl_id, :verb_id]
+  @unique_index_name :bonfire_data_access_control_grant_unique_idx
+  # what instances created before `replace_grant_unique_index/0` started with, under Ecto's default name
+  @previous_unique_index [:acl_id, :subject_id, :verb_id]
 
   # create_grant_table/{0,1}
 
@@ -78,7 +84,7 @@ defmodule Bonfire.Data.AccessControl.Grant.Migration do
         Ecto.Migration.unique_index(
           unquote(@grant_table),
           unquote(@unique_index),
-          unquote(opts)
+          Keyword.put_new(unquote(opts), :name, unquote(@unique_index_name))
         )
       )
     end
@@ -90,7 +96,14 @@ defmodule Bonfire.Data.AccessControl.Grant.Migration do
   def drop_grant_unique_index(opts \\ [])
 
   def drop_grant_unique_index(opts),
-    do: drop_if_exists(unique_index(@grant_table, @unique_index, opts))
+    do:
+      drop_if_exists(
+        unique_index(
+          @grant_table,
+          @unique_index,
+          Keyword.put_new(opts, :name, @unique_index_name)
+        )
+      )
 
   # migrate_grant/{0,1}
 
@@ -117,6 +130,39 @@ defmodule Bonfire.Data.AccessControl.Grant.Migration do
   end
 
   defmacro migrate_grant(dir), do: mg(dir)
+
+  @doc """
+  Replaces the unique index that older instances started with, on `(acl_id, subject_id, verb_id)`, by one on the same columns that starts with the subject. Deleting any pointer looks for the grants to it (the foreign key on `subject_id`), and with no index starting with that column each delete read the whole table (8 GB, 3.8 s on a big instance). New instances get this index with the table, so this changes nothing for them.
+
+  The old index is dropped only once the new one is built, so no duplicate can get in. An interrupted concurrent build leaves an invalid index that enforces nothing and that `IF NOT EXISTS` would skip, so one is dropped and built again.
+
+  Limits: building reads the whole table and needs room for both indexes. On a big instance, build it by hand before upgrading, with the same name, and this skips it.
+  """
+  def replace_grant_unique_index do
+    if invalid_index?(@unique_index_name) do
+      drop_index_for_pointer(@grant_table, @unique_index, name: @unique_index_name)
+    end
+
+    create_index_for_pointer(@grant_table, @unique_index, unique: true, name: @unique_index_name)
+
+    drop_index_for_pointer(@grant_table, @previous_unique_index)
+  end
+
+  def restore_grant_unique_index do
+    create_index_for_pointer(@grant_table, @previous_unique_index, unique: true)
+
+    drop_index_for_pointer(@grant_table, @unique_index, name: @unique_index_name)
+  end
+
+  defp invalid_index?(name) do
+    %{rows: rows} =
+      repo().query!(
+        "SELECT 1 FROM pg_index WHERE indexrelid = to_regclass($1) AND NOT indisvalid",
+        [to_string(name)]
+      )
+
+    rows != []
+  end
 
   @covering_index [:acl_id, :verb_id, :subject_id, :value]
 
